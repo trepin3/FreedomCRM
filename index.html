@@ -2133,6 +2133,12 @@ window.addEventListener('message', function(e) {
 
   if (started) {
     trellusActiveSessions.set(sessionId, { leadId: leadId, at: Date.now() });
+    // The dialer has consumed this lead. This — not the card — is what says
+    // how much of the stack is genuinely left to call, and it is the only
+    // signal that arrives while an agent is parallel dialling without
+    // dispositioning anything.
+    trellusDialed.add(leadId);
+    maybeTopUp();
     // The lead attached to the call, never whichever card happens to be on
     // screen — a rep parallel dialling is looking at one and talking to another.
     trellusRelay('start', sessionId, leadId, p.started_at || '');
@@ -2779,6 +2785,9 @@ async function loadLeads() {
     }
     state.leads = fresh;
     state.currentIdx = 0;
+    // Everything here came back dialable, so nothing carried over is still
+    // suppressed. Resetting also stops the set growing all session.
+    dispositionedLeads.clear();
     if (fresh.length === 0) {
       renderEmpty();
       announceStack('empty');
@@ -2805,13 +2814,42 @@ async function loadLeads() {
 // nothing is listening, nothing happens, which is exactly what should happen
 // for a rep who does not have the extension.
 // ══════════════════════════════════════════════════
+/**
+ * Leads the agent has dispositioned, so the dialer stops offering them.
+ *
+ * The stack contract only ever described the whole stack — loaded, empty,
+ * released, requested. Nothing said "this one lead is done", so a dialer whose
+ * queue is a snapshot kept serving leads the CRM had already taken out of the
+ * pool. Agents were marking the same person not-interested three times and
+ * watching them come straight back.
+ *
+ * No new message type is needed. Trellus replace the queue wholesale on
+ * `loaded`, so re-announcing the stack without the dispositioned lead removes
+ * it. It is a postMessage, not a server call, so this costs nothing.
+ */
+const dispositionedLeads = new Set();
+
+function dropFromDialer(lead) {
+  if (!lead) return;
+  const id = String(lead.lead_id || '');
+  if (!id || dispositionedLeads.has(id)) return;
+  dispositionedLeads.add(id);
+  announceStack('loaded');
+}
+
 function announceStack(reason) {
   try {
     // released and empty both mean "you hold nothing", so they carry nothing.
     // Sending the old list alongside a message saying it is gone invites a
     // reader to use it, and at that moment those leads belong to the pool.
     const gone = (reason === 'released' || reason === 'empty');
-    const leads = (gone ? [] : (state.leads || [])).map(function(l) {
+    // Dispositioned leads are dropped from the payload. advanceLead only moves
+    // the index — it never removes the lead from state.leads — so without this
+    // the next snapshot would hand Trellus back the very lead an agent had
+    // just marked, which is exactly what reps were reporting.
+    const leads = (gone ? [] : (state.leads || []))
+      .filter(function(l) { return !dispositionedLeads.has(String(l.lead_id || '')); })
+      .map(function(l) {
       return {
         lead_id: l.lead_id || '',
         // Their queue needs something to dial. Sent as stored — the CRM's own
@@ -3450,9 +3488,37 @@ const TOP_UP_DRY_COOLDOWN_MS = 10 * 60 * 1000;   // nothing to give: back off ha
 let topUpInFlight = false;
 let topUpNextAllowedAt = 0;
 
+// Leads the dialer has actually placed a call to. Not the same thing as the
+// card position at all — see below.
+const trellusDialed = new Set();
+
+/**
+ * How many leads in the stack nobody has dialled yet.
+ *
+ * The card position is the wrong measure when a dialer is driving. An agent
+ * only advances the card when they disposition, which is mostly on connects,
+ * so after a hundred parallel dials the card can still be sitting at lead
+ * fifteen. The top-up looked at that, saw a hundred and thirty left, and did
+ * nothing — while Trellus had nearly emptied its queue and could no longer
+ * fill five lines. The symptom is the dialer quietly dropping to one or two at
+ * a time, which looks like a Trellus problem and is not.
+ *
+ * So take whichever is smaller: what is ahead of the card, or what nobody has
+ * dialled. Either running low is a reason to fetch more.
+ */
+function stackRunway() {
+  const leads = state.leads || [];
+  const byCard = leads.length - state.currentIdx - 1;
+  if (!trellusDialed.size) return byCard;
+  let undialed = 0;
+  for (let i = 0; i < leads.length; i++) {
+    if (!trellusDialed.has(String(leads[i].lead_id || ''))) undialed++;
+  }
+  return Math.min(byCard, undialed);
+}
+
 function maybeTopUp() {
-  const left = (state.leads || []).length - state.currentIdx - 1;
-  if (left > TOP_UP_WHEN_LEFT) return;
+  if (stackRunway() > TOP_UP_WHEN_LEFT) return;
   if (Date.now() < topUpNextAllowedAt) return;
   topUpLeads();
 }
@@ -3735,6 +3801,11 @@ async function confirmCallback() {
   // only disposition that did not say so — the lead sat there looking untouched
   // while the agent had already set a time with them.
   markLeadWorked(lead.state, lead.rowIndex);
+
+  // A booked lead is held for that agent and is no longer dialable, so the
+  // dialer has to stop offering it. There is no undo window on this path,
+  // so it goes immediately.
+  dropFromDialer(lead);
 
   // Refresh callback cache so the due-alert loop knows about it
   setTimeout(loadMyCallbacks, 1500);
@@ -4240,6 +4311,16 @@ function commitPendingUndo() {
   state.pendingUndo.committed = true;
   if (state.pendingUndo.tickId) clearInterval(state.pendingUndo.tickId);
   state.pendingUndo.onCommit();
+  // Here rather than where the disposition is chosen: until the undo window
+  // closes the agent may still take it back, and a lead pulled from the dialer
+  // and then restored is worse than one pulled a few seconds late. DCID, sold
+  // and wrong all route through this one place.
+  try {
+    const snap = state.pendingUndo.snapshot;
+    if (snap && typeof snap.prevIdx === 'number') {
+      dropFromDialer((state.leads || [])[snap.prevIdx]);
+    }
+  } catch (e) {}
   state.pendingUndo = null;
   document.getElementById('undoContainer').innerHTML = '';
 }
