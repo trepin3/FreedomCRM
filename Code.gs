@@ -423,6 +423,20 @@ const CALLBACK_HOLD_MS     = 72 * 60 * 60 * 1000;  // booking agent keeps it thi
 const CODE_VERSION         = '2026-12-09.pool-depth';
 
 const REDIAL_COOLDOWN_MS   = 15 * 60 * 1000;
+
+// How long before the same person is called again on the SAME day.
+//
+// Once every lead in a state has had one attempt, the queue comes round and
+// starts again — a second pass catches people who were out at lunch and home
+// by five. The fifteen-minute cooldown exists so two agents do not collide on
+// one lead; it is far too short to be the gap between deliberate attempts at
+// the same prospect.
+//
+// An hour. That is Kepler's call and allows a lot of passes across a working
+// day — the thing holding total attempts down is the state running out of
+// untouched leads first, not this gap. A few states cap how often one number
+// may be called in a day, so this is the number to change if that applies.
+const SAME_DAY_REDIAL_MS   = 1 * 60 * 60 * 1000;
 // A stack nobody has actually dialled or dispositioned in this long goes back,
 // however alive the browser looks. The heartbeat is meant to protect an agent
 // between calls, not to hold 150 leads because a tab is open on a spare
@@ -1375,6 +1389,7 @@ function getLeads(stateCode, agent, me, size) {
 
     const data = sheet.getRange(2, 1, lastRow - 1, LEAD_COLS.length).getValues();
     const now = Date.now();
+    const todayStart = getRangeCutoff('today').getTime();
 
     const iStatus = ix_('Status'), iLockBy = ix_('Locked By');
     const iAtt = ix_('Attempts'), iStart = ix_('Last Call Start');
@@ -1401,8 +1416,13 @@ function getLeads(stateCode, agent, me, size) {
       // call completes — so this is the last guard against two agents dialling
       // the same prospect minutes apart.
       const lastCall = parseStamp_(row[iStart]);
-      if (lastCall && now - lastCall < REDIAL_COOLDOWN_MS &&
-          !lockOwnerIsMe_(row[iLockBy], me)) return;
+      if (lastCall && !lockOwnerIsMe_(row[iLockBy], me)) {
+        // Two different waits. The short one stops two agents landing on the
+        // same lead minutes apart. The long one is the gap between deliberate
+        // attempts at someone already called today.
+        const gap = (lastCall >= todayStart) ? SAME_DAY_REDIAL_MS : REDIAL_COOLDOWN_MS;
+        if (now - lastCall < gap) return;
+      }
 
       const lockedBy = String(row[iLockBy] || '');
       if (lockedBy) {
@@ -1418,10 +1438,16 @@ function getLeads(stateCode, agent, me, size) {
       const hold = parseStamp_(row[iHold]);
       if (hold && now < hold && String(row[iCbAgent] || '') !== String(agent || '')) return;
 
+      const lastAt = parseStamp_(row[iStart]);
       avail.push({
         rowIndex: i + 2, row: row,
         attempts: Number(row[iAtt]) || 0,
-        last: parseStamp_(row[iStart])
+        last: lastAt,
+        // Lifetime attempts buried anything ever dialled behind everything
+        // never dialled, permanently — a lead called once last month sorted
+        // below one called twice yesterday. What matters to today's queue is
+        // whether this person has heard from us today.
+        today: !!lastAt && lastAt >= todayStart
       });
     });
 
@@ -1431,15 +1457,31 @@ function getLeads(stateCode, agent, me, size) {
     // top rows, queueing them behind each other's locks. It also means the
     // oldest rows are dialled to death while newer ones are never reached.
     avail.forEach(function(item) { item.shuffle = Math.random(); });
+    // Everyone in the state gets a first attempt before anyone gets a second.
+    // Once that is exhausted the queue comes round again, longest wait first,
+    // so the second pass follows the order the first one went out in.
     avail.sort(function(a, b) {
-      if (a.attempts === 0 && b.attempts !== 0) return -1;
-      if (b.attempts === 0 && a.attempts !== 0) return 1;
-      if (a.attempts === 0 && b.attempts === 0) return a.shuffle - b.shuffle;
+      if (a.today !== b.today) return a.today ? 1 : -1;   // untouched today wins
+      if (!a.today) {
+        if (a.attempts !== b.attempts) return a.attempts - b.attempts;
+        return a.shuffle - b.shuffle;
+      }
       return a.last - b.last;
     });
 
     // Top the existing stack back up to a full one rather than replacing it.
-    const fresh = avail.slice(0, Math.max(0, want - mine.length));
+    // Top up on leads still worth calling, not on everything held.
+    //
+    // This counted every held lead toward the hundred and fifty, including
+    // ones already dialled. A no-answer is not a disposition, so it stays
+    // `new` and stays theirs — an agent who worked a stack and asked for
+    // another got their own ninety-five dialled leads back plus fifty-five
+    // fresh. The dialer had already called the ninety-five and would not
+    // queue them, so the stack looked like fifty-five.
+    const stillWorth = mine.filter(function(m) {
+      return !m.last || (now - m.last) >= SAME_DAY_REDIAL_MS;
+    }).length;
+    const fresh = avail.slice(0, Math.max(0, want - stillWorth));
     const batch = mine.concat(fresh);
     if (!batch.length) return { leads: [], state: stateCode };
 
