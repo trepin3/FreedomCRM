@@ -420,7 +420,7 @@ const CALLBACK_HOLD_MS     = 72 * 60 * 60 * 1000;  // booking agent keeps it thi
 // steps, and doing the first without the second leaves the web app serving old
 // code while the editor runs new code — which has quietly happened here more
 // than once. ping reports this so the question is answerable from outside.
-const CODE_VERSION         = '2026-12-09.pool-depth';
+const CODE_VERSION         = '2026-12-10.repeat-passes';
 
 const REDIAL_COOLDOWN_MS   = 15 * 60 * 1000;
 
