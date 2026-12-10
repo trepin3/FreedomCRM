@@ -420,7 +420,7 @@ const CALLBACK_HOLD_MS     = 72 * 60 * 60 * 1000;  // booking agent keeps it thi
 // steps, and doing the first without the second leaves the web app serving old
 // code while the editor runs new code — which has quietly happened here more
 // than once. ping reports this so the question is answerable from outside.
-const CODE_VERSION         = '2026-10-08.dial-load';
+const CODE_VERSION         = '2026-12-09.lead-audit';
 
 const REDIAL_COOLDOWN_MS   = 15 * 60 * 1000;
 // A stack nobody has actually dialled or dispositioned in this long goes back,
@@ -3325,6 +3325,147 @@ function authFailures(hours) {
   return out;
 }
 
+/**
+ * What a batch of leads actually is, and whether the numbers can still be
+ * dialled.
+ *
+ * Two separate problems turn up together. Leads get tagged with a source they
+ * did not come from — a file labelled one thing carrying another vendor's
+ * data — and aged data carries numbers that were disconnected years ago. The
+ * dialer reports the second as "the phone network recently reported the
+ * destination number as not found", which reads as a dialer fault and is not.
+ *
+ * NANP rules settle the difference. A number that breaks them was never
+ * dialable and is a data problem. A number that is structurally fine but dead
+ * is a lead-age problem, and no amount of fixing the CRM will help.
+ *
+ *   auditSource('Tony Leads')      any part of the source, case-insensitive
+ *   auditSource('')                every source, summarised
+ */
+function auditSource(needle) {
+  const q = String(needle || '').trim().toLowerCase();
+  const L = [q ? 'LEAD AUDIT — source containing "' + needle + '"' : 'LEAD AUDIT — every source', ''];
+
+  const bySource = {};
+  activeStates_().forEach(function(code) {
+    const sheet = SpreadsheetApp.openById(sheets_()[code]).getSheetByName('Leads');
+    const lr = sheet ? sheet.getLastRow() : 0;
+    if (lr < 2) return;
+    sheet.getRange(2, 1, lr - 1, LEAD_COLS.length).getValues().forEach(function(row) {
+      const src = String(row[ix_('Lead Source')] || '(none)');
+      if (q && src.toLowerCase().indexOf(q) === -1) return;
+      const b = bySource[src] = bySource[src] || {
+        n: 0, bad: 0, dialable: 0, worked: 0, oldest: null, newest: null,
+        states: {}, samples: [], badSamples: []
+      };
+      b.n++;
+      b.states[code] = (b.states[code] || 0) + 1;
+
+      const phone = phoneKey_(row[ix_('Phone')]);
+      const why = nanpProblem_(phone);
+      if (why) {
+        b.bad++;
+        if (b.badSamples.length < 5) {
+          b.badSamples.push(String(row[ix_('Phone')] || '(blank)') + ' — ' + why);
+        }
+      }
+      const st = String(row[ix_('Status')] || '').toLowerCase();
+      if (DIALABLE.indexOf(st) !== -1) b.dialable++;
+      if (Number(row[ix_('Attempts')]) || 0) b.worked++;
+
+      const added = parseStamp_(row[ix_('Date Added')]);
+      if (added) {
+        if (!b.oldest || added < b.oldest) b.oldest = added;
+        if (!b.newest || added > b.newest) b.newest = added;
+      }
+      if (b.samples.length < 3) {
+        const extra = String(row[ix_('Extra Data')] || '');
+        if (extra) b.samples.push(extra.slice(0, 160));
+      }
+    });
+  });
+
+  const names = Object.keys(bySource).sort(function(a, b) { return bySource[b].n - bySource[a].n; });
+  if (!names.length) { L.push('  Nothing matched.'); const o = L.join('\n'); Logger.log(o); return o; }
+
+  names.forEach(function(src) {
+    const b = bySource[src];
+    const pct = b.n ? Math.round(b.bad / b.n * 100) : 0;
+    L.push(src);
+    L.push('   leads         : ' + b.n + '   (' + Object.keys(b.states).map(function(s) {
+      return s + ' ' + b.states[s]; }).join(', ') + ')');
+    L.push('   still dialable: ' + b.dialable + '      ever dialled: ' + b.worked);
+    L.push('   bad numbers   : ' + b.bad + '  (' + pct + '% — structurally impossible, never dialable)');
+    b.badSamples.forEach(function(s) { L.push('        ' + s); });
+    if (b.oldest) {
+      L.push('   uploaded      : ' + fmtDateTime(new Date(b.oldest)) +
+             (b.newest && b.newest !== b.oldest ? '  to  ' + fmtDateTime(new Date(b.newest)) : ''));
+    }
+    b.samples.forEach(function(s) { L.push('   vendor data   : ' + s); });
+    L.push('');
+  });
+
+  L.push('A structurally bad number was never callable — that is the vendor\'s');
+  L.push('problem and worth a refund request. A valid number that is dead is');
+  L.push('simply old data, and nothing here can revive it.');
+  L.push('');
+  L.push('To retag a mislabelled batch:  retagSource("old name", "new name")');
+
+  const out = L.join('\n');
+  Logger.log(out);
+  return out;
+}
+
+/**
+ * Why a number could never be dialled, or '' if it is structurally fine.
+ * Being valid here says nothing about whether it is still connected.
+ */
+function nanpProblem_(digits) {
+  const d = String(digits || '');
+  if (!d) return 'blank';
+  if (d.length !== 10) return d.length + ' digits';
+  const area = d.slice(0, 3), exch = d.slice(3, 6);
+  if (area.charAt(0) === '0' || area.charAt(0) === '1') return 'area code starts ' + area.charAt(0);
+  if (exch.charAt(0) === '0' || exch.charAt(0) === '1') return 'exchange starts ' + exch.charAt(0);
+  if (area.charAt(1) === '9' && area.charAt(2) === '9') return area + ' is reserved';
+  if (exch.slice(1) === '11') return exch + ' is an N11 service code';
+  if (area.slice(1) === '11') return area + ' is an N11 service code';
+  if (/^(\d)\1{9}$/.test(d)) return 'all the same digit';
+  if (d === '1234567890' || d === '0123456789') return 'placeholder';
+  return '';
+}
+
+/**
+ * Rename a lead source across every state. For a batch that arrived carrying
+ * the wrong label.
+ *
+ *   retagSource('Goat Vet T-1', 'Tony Leads 11.05.24 (aged 2023)')
+ */
+function retagSource(from, to) {
+  const a = String(from || '').trim(), b = String(to || '').trim();
+  if (!a || !b) return 'retagSource("existing source", "new source")';
+
+  let changed = 0;
+  const detail = [];
+  activeStates_().forEach(function(code) {
+    const sheet = SpreadsheetApp.openById(sheets_()[code]).getSheetByName('Leads');
+    const lr = sheet ? sheet.getLastRow() : 0;
+    if (lr < 2) return;
+    const range = sheet.getRange(2, COL['Lead Source'], lr - 1, 1);
+    const vals = range.getValues();
+    let n = 0;
+    vals.forEach(function(r) {
+      if (String(r[0] || '').trim() === a) { r[0] = b; n++; }
+    });
+    if (n) { range.setValues(vals); changed += n; detail.push(code + ':' + n); }
+  });
+  const msg = 'Retagged ' + changed + ' lead(s) from "' + a + '" to "' + b + '"' +
+              (detail.length ? '  [' + detail.join(', ') + ']' : '') +
+              (changed ? '' : '\nNo exact match. Run auditSource("") to see the source names as stored.');
+  Logger.log(msg);
+  return msg;
+}
+
 function whoIs(needle) {
   const q = String(needle || '').trim().toLowerCase();
   if (!q) {
@@ -3839,6 +3980,44 @@ function actionTrellusActivity(me, body) {
   return { success: true, applied: ev, state: found.state, held: held };
 }
 
+/**
+ * Find a lead by phone number, for a call that carries no lead id.
+ *
+ * An inbound call has no lead attached — the dialer knows who rang, not which
+ * record it belongs to — so the webhook arrives without a lead_id and used to
+ * be rejected outright. A prospect who phoned in to say stop was invisible:
+ * one called, said she was not interested, and was dialed again the next day
+ * because nothing here ever heard about it.
+ *
+ * Several rows can share a number. The most recently called is returned, since
+ * an inbound call is nearly always a reply to the last outbound.
+ */
+function leadRowByPhone_(phone) {
+  const want = phoneKey_(phone);
+  if (want.length < 10) return null;
+
+  let best = null;
+  activeStates_().forEach(function(code) {
+    let sheet;
+    try {
+      sheet = SpreadsheetApp.openById(sheets_()[code]).getSheetByName('Leads');
+    } catch (e) { return; }
+    const lr = sheet ? sheet.getLastRow() : 0;
+    if (lr < 2) return;
+
+    const phones = sheet.getRange(2, COL['Phone'], lr - 1, 1).getValues();
+    for (let i = 0; i < phones.length; i++) {
+      if (phoneKey_(phones[i][0]) !== want) continue;
+      const rowIndex = i + 2;
+      const when = parseStamp_(sheet.getRange(rowIndex, COL['Last Call Start']).getValue()) || 0;
+      if (!best || when > best.when) {
+        best = { sheet: sheet, rowIndex: rowIndex, state: code, when: when };
+      }
+    }
+  });
+  return best;
+}
+
 function actionTrellusEvent(body) {
   // Reported on every response. A dialer that gives up on a slow acknowledgement
   // reports it as a call it could not log, so how long this takes is the first
@@ -3864,10 +4043,27 @@ function actionTrellusEvent(body) {
   // Acknowledged, not re-applied. A retry must not disposition twice.
   if (alreadyProcessed_(key)) return { success: true, duplicate: true };
 
-  const leadId = String(body.lead_id || '').trim().toUpperCase();
-  if (!leadId) return { error: 'no lead_id' };
+  let leadId = String(body.lead_id || '').trim().toUpperCase();
 
-  const found = leadRowById_(leadId);
+  // No lead id means an inbound call: the dialer knows the number that rang,
+  // not which record it belongs to. Resolve it by phone rather than refusing
+  // the event — refusing is how someone who called in to say stop went
+  // unrecorded and was dialed again the next day.
+  let found = null;
+  if (leadId) {
+    found = leadRowById_(leadId);
+  } else {
+    const caller = body.caller || body.from || body.phone ||
+                   body.caller_id || body.prospect_phone || '';
+    found = caller ? leadRowByPhone_(caller) : null;
+    if (!found) {
+      return { error: 'no lead_id',
+               note: caller ? 'no lead matches ' + caller : 'no caller number either' };
+    }
+    // Everything downstream keys on this — the dedupe row, the activity log.
+    leadId = String(found.sheet.getRange(found.rowIndex, COL['Lead ID']).getValue() || '')
+               .trim().toUpperCase();
+  }
   if (!found) return { error: 'not_found' };
 
   // rep_email may be an address we do not hold. It used to fall through to
