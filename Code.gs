@@ -420,7 +420,7 @@ const CALLBACK_HOLD_MS     = 72 * 60 * 60 * 1000;  // booking agent keeps it thi
 // steps, and doing the first without the second leaves the web app serving old
 // code while the editor runs new code — which has quietly happened here more
 // than once. ping reports this so the question is answerable from outside.
-const CODE_VERSION         = '2026-12-09.lead-audit';
+const CODE_VERSION         = '2026-12-09.pool-depth';
 
 const REDIAL_COOLDOWN_MS   = 15 * 60 * 1000;
 // A stack nobody has actually dialled or dispositioned in this long goes back,
@@ -3342,6 +3342,95 @@ function authFailures(hours) {
  *   auditSource('Tony Leads')      any part of the source, case-insensitive
  *   auditSource('')                every source, summarised
  */
+/**
+ * Why a stack came back smaller than it should have.
+ *
+ * getLeads asks for a hundred and fifty and hands back whatever survives six
+ * filters. When an agent gets fifty-five the useful question is which filter
+ * ate the rest, and the answer is almost never the same twice: a pool running
+ * dry looks identical from the dialer to a pool held by somebody else, or to
+ * one where every lead was called in the last fifteen minutes.
+ *
+ * Counts the same way getLeads does, and reports each filter separately.
+ *
+ *   poolDepth('AZ')     one state
+ *   poolDepth()         every active state
+ */
+function poolDepth(stateCode, agentName) {
+  const want = String(stateCode || '').trim().toUpperCase();
+  const codes = want ? [want] : activeStates_();
+  const me = agentName ? userByName_(agentName) : null;
+  const L = ['POOL DEPTH' + (agentName ? ' — as ' + agentName : '') + '', ''];
+
+  codes.forEach(function(code) {
+    if (!sheets_()[code]) { L.push(code + ' — no such state'); return; }
+    const sheet = SpreadsheetApp.openById(sheets_()[code]).getSheetByName('Leads');
+    const lr = sheet ? sheet.getLastRow() : 0;
+    if (lr < 2) { L.push(code + ' — empty'); return; }
+
+    const data = sheet.getRange(2, 1, lr - 1, LEAD_COLS.length).getValues();
+    const now = Date.now();
+    const c = { total: 0, notDialable: 0, locked: 0, cooldown: 0, cbHold: 0,
+                free: 0, byStatus: {}, holders: {} };
+
+    data.forEach(function(row) {
+      c.total++;
+      const st = String(row[ix_('Status')] || '').toLowerCase() || '(new)';
+      c.byStatus[st] = (c.byStatus[st] || 0) + 1;
+
+      if (DIALABLE.indexOf(String(row[ix_('Status')] || '').toLowerCase()) === -1) {
+        c.notDialable++; return;
+      }
+      const lockedBy = String(row[ix_('Locked By')] || '').trim();
+      if (lockedBy) {
+        c.locked++;
+        const who = /^U\d+$/i.test(lockedBy) ? ((userById_(lockedBy) || {}).name || lockedBy) : lockedBy;
+        c.holders[who] = (c.holders[who] || 0) + 1;
+        return;
+      }
+      const lastCall = parseStamp_(row[ix_('Last Call Start')]);
+      if (lastCall && now - lastCall < REDIAL_COOLDOWN_MS) { c.cooldown++; return; }
+
+      const hold = parseStamp_(row[ix_('Callback Hold Until')]);
+      if (hold && now < hold) { c.cbHold++; return; }
+
+      c.free++;
+    });
+
+    L.push(code + '   ' + c.total + ' leads');
+    L.push('   a fresh stack would get : ' + Math.min(c.free, RESERVE_SIZE) +
+           (c.free < RESERVE_SIZE ? '   <-- the pool is the limit, not the CRM' : ''));
+    L.push('   free to reserve         : ' + c.free);
+    L.push('   already dispositioned   : ' + c.notDialable);
+    L.push('   held by an agent        : ' + c.locked +
+           (Object.keys(c.holders).length
+             ? '   (' + Object.keys(c.holders).map(function(h) {
+                 return h + ' ' + c.holders[h]; }).join(', ') + ')' : ''));
+    L.push('   called in last 15 min   : ' + c.cooldown + '   (redial cooldown)');
+    L.push('   on a callback hold      : ' + c.cbHold);
+    L.push('   by status               : ' + Object.keys(c.byStatus).sort().map(function(s) {
+      return s + ' ' + c.byStatus[s]; }).join(', '));
+    L.push('');
+  });
+
+  L.push('Held leads come back on their own: a stack with nothing dialled for an');
+  L.push('hour is released, and sweepLocks runs the rules every fifteen minutes.');
+  L.push('Cooldown clears by itself. Dispositioned leads do not come back.');
+
+  const out = L.join('\n');
+  Logger.log(out);
+  return out;
+}
+
+function userByName_(name) {
+  const n = String(name || '').trim().toLowerCase();
+  const all = usersAll_();
+  for (let i = 0; i < all.length; i++) {
+    if (String(all[i].name || '').trim().toLowerCase() === n) return all[i];
+  }
+  return null;
+}
+
 function auditSource(needle) {
   const q = String(needle || '').trim().toLowerCase();
   const L = [q ? 'LEAD AUDIT — source containing "' + needle + '"' : 'LEAD AUDIT — every source', ''];
